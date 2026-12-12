@@ -1,0 +1,10 @@
+{
+  "name": "vault-and-key",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vault & Key — powered by Carbyne & Graphene (prototype)",
+  "scripts": {
+    "test": "node --test tests/vault-engine.test.mjs"
+  }
+}

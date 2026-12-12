@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Vault & Key</title>
+<meta name="description" content="Vault & Key — quantum-safe storage for your family's critical documents and the keys that unlock them. Powered by Carbyne & Graphene.">
+<meta name="theme-color" content="#07090F">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/carbyne-64.png">
+<link rel="apple-touch-icon" href="icons/carbyne-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="brand">
+      <span class="logos"><img src="icons/carbyne-64.png" alt="Carbyne" width="36" height="36"><img src="icons/graphene-64.png" alt="Graphene" width="36" height="36"></span>
+      <div><h1>Vault & Key</h1><p>Powered by Carbyne & Graphene</p></div>
+    </div>
+    <div class="top-actions">
+      <button class="btn small" id="install-btn" type="button">Install App</button>
+    </div>
+  </header>
+  <p class="prototype">Working prototype. Encryption and key-splitting run for real on your device; payments and blockchain activity are simulated.</p>
+  <section id="status" class="metrics" aria-live="polite"></section>
+  <nav id="tabs" class="tabs" aria-label="Sections"></nav>
+  <main id="view"></main>
+  <div id="toast" class="toast hidden" role="status"></div>
+</div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

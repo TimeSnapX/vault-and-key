@@ -1,0 +1,43 @@
+{
+  "id": "/vault-and-key/?app=vault-and-key",
+  "name": "Vault & Key",
+  "short_name": "Vault & Key",
+  "description": "Vault & Key — quantum-safe storage for your family's critical documents and the keys that unlock them. Powered by Carbyne & Graphene.",
+  "start_url": "./",
+  "scope": "/vault-and-key/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07090F",
+  "theme_color": "#07090F",
+  "categories": [
+    "utilities",
+    "security",
+    "productivity"
+  ],
+  "icons": [
+    {
+      "src": "icons/carbyne-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/carbyne-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
