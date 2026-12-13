@@ -1,9 +1,9 @@
 // Vault & Key service worker — network-first, never caches API or auth calls.
-const CACHE_NAME = 'vault-and-key-v1';
+const CACHE_NAME = 'vault-and-key-v3';
 const PRECACHE = [
   './', './index.html', './style.css', './manifest.webmanifest',
-  './js/vault-engine.js', './js/app.js',
-  './icons/carbyne-192.png', './icons/carbyne-512.png', './icons/carbyne-64.png', './icons/graphene-64.png',
+  './js/vault-engine.js', './js/consumer.js', './js/app.js',
+  './icons/vk-192.png', './icons/vk-512.png', './icons/vk-64.png',
   './icons/maskable-192.png', './icons/maskable-512.png',
 ];
 

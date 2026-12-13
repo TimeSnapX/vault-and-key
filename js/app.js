@@ -1,356 +1,383 @@
-// Vault & Key — UI. Real crypto from vault-engine.js; chain and payments are simulated.
 import * as E from './vault-engine.js';
+import * as C from './consumer.js';
+const { esc } = C;
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
-const $ = (s) => document.querySelector(s);
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const g2 = (n) => Number(n).toFixed(2);
-const g4 = (n) => Number(n).toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0');
-const aud = (n) => 'A$' + Number(n).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-let state = load();
-let tab = 'start';
-let proMode = false;
-let walletOpen = false;
-let selectedPass = state.passId || 'document';
-let sessionShares = [];          // shown once after issue; never persisted
-const unlocked = new Map();      // docId -> { bytes, mime } (session only)
-const photos = [];               // { name, url, bytes } (session only)
-const ui = { owner: state.ownerLabel || '', category: E.DOC_CATEGORIES[0], policy: '12-month heir timelock', gLabel: '', gRole: 'Family', claimShares: '', kitShares: '', k: String(state.threshold.k), kitEncrypted: true, manifestDoc: '' };
-let kitFileText = '';
-let recovered = [];
-let pendingFiles = [];
-let pendingPhotos = [];
-let manifestShown = false;
-
-function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(E.STORAGE_KEY) || 'null');
-    if (s && s.version === 1) return Object.assign(E.newState(), s);
-  } catch (e) { /* fall through */ }
-  return E.newState();
-}
-function save() { localStorage.setItem(E.STORAGE_KEY, JSON.stringify(state)); }
-function toast(msg, err) {
-  const t = $('#toast');
-  t.textContent = msg;
-  t.className = 'toast' + (err ? ' err' : '');
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.add('hidden'), 4200);
-}
-function download(name, data, mime) {
-  const url = URL.createObjectURL(new Blob([data], { type: mime || 'application/octet-stream' }));
-  const a = document.createElement('a');
-  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
-}
-const tier = () => E.getVaultTier(state.stakedCarb, state.accountClass);
-const devKey = () => (state.deviceKeyHex ? E.hexToBytes(state.deviceKeyHex) : null);
-const blockLabel = () => 'Block #' + (1000 + state.ledger.length + 1);
-const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message || String(e), true); } render(); };
-
-/* ---------- actions ---------- */
-async function issueShares(key, k, roster) {
-  const raw = E.splitSecret(key, k, roster.length);
-  state.threshold = { k, n: roster.length };
-  state.guardians = [];
-  sessionShares = [];
-  for (let i = 0; i < roster.length; i++) {
-    const enc = E.encodeShare(raw[i], k);
-    state.guardians.push({ label: roster[i].label, role: roster[i].role, x: raw[i].x, fingerprint: (await E.sha256Hex(raw[i].data)).slice(0, 12) });
-    sessionShares.push({ label: roster[i].label, role: roster[i].role, enc });
-  }
-  state.keyFingerprint = await E.keyFingerprint(key);
-}
-const DEFAULT_ROSTER = [{ label: 'Spouse / Family', role: 'Family' }, { label: 'Family Solicitor', role: 'Solicitor' }, { label: 'Hardware Guardian', role: 'Hardware' }];
-
-async function createVault() {
-  if (!tier().eligible) throw new Error('Choose a Vault Pass first (minimum 10 CARB stake).');
-  if (state.vaultCreated) return;
-  E.chargeTx(state, 'VaultCreateTx', 'Vault created');
-  const key = E.generateVaultKey();
-  state.deviceKeyHex = E.bytesToHex(key);
-  await issueShares(key, 2, DEFAULT_ROSTER);
-  state.vaultCreated = true;
-  save();
-}
-const checkout = guard(async () => {
-  const q = E.applyAudCheckout(state, selectedPass);
-  await createVault();
-  save();
-  toast('Paid ' + aud(q.totalAud) + ' (simulated). ' + state.stakedCarb + ' CARB staked, vault created.');
-  tab = 'docs';
-});
-const directStake = guard(async () => { E.applyDirectStake(state, selectedPass); save(); toast(state.stakedCarb + ' CARB staked (simulated). GRAPH starts after the 48 h warmup.'); });
-const warmup = guard(async () => { const d = E.simulateWarmupClaim(state); save(); toast('Warmup done. First daily drop: +' + d + ' GRAPH (Era-0 model estimate, not a promise).'); });
-const makeVault = guard(async () => { await createVault(); toast('Vault created (-0.10 GRAPH).'); });
-
-const sealDocs = guard(async () => {
-  if (!state.vaultCreated) throw new Error('Create your vault first (Get Started).');
-  if (!pendingFiles.length) throw new Error('Choose a file to seal.');
-  const limit = tier().id === 'document' ? 50 : Infinity;
-  for (const f of pendingFiles) {
-    if (state.docs.length >= limit) throw new Error('Document Vault Pass holds up to 50 documents.');
-    if (f.size > 1_500_000) throw new Error(f.name + ' is over the 1.5 MB prototype limit.');
-    const plain = new Uint8Array(await f.arrayBuffer());
-    E.chargeTx(state, 'VaultSealTx', f.name);
-    const enc = await E.encryptBytesAesGcm(plain, devKey());
-    state.docs.push({ id: 'doc-' + (state.docs.length + 1) + '-' + Date.now().toString(36), title: f.name, category: ui.category, policy: ui.policy, mime: f.type || 'application/octet-stream', sizeBytes: plain.length, digest: await E.sha256Hex(plain), ivHex: enc.ivHex, ciphertextB64: E.bytesToBase64(enc.ciphertext), sealedAt: blockLabel() });
-  }
-  pendingFiles = [];
-  save();
-  toast('Sealed with AES-256-GCM (-0.05 GRAPH each).');
-});
-const unlockDoc = guard(async (id) => {
-  const d = state.docs.find((x) => x.id === id);
-  E.chargeTx(state, 'VaultUnlockTx', d.title);
-  const bytes = await E.decryptBytesAesGcm(E.base64ToBytes(d.ciphertextB64), d.ivHex, devKey());
-  if ((await E.sha256Hex(bytes)) !== d.digest) throw new Error('Digest mismatch — document was altered.');
-  unlocked.set(id, { bytes, mime: d.mime });
-  save();
-  toast('Unlocked (-0.10 GRAPH). Digest verified.');
-});
-const relock = (id) => { unlocked.delete(id); toast('Re-locked on this device (0 GRAPH).'); render(); };
-const heartbeat = guard(async () => { E.chargeTx(state, 'VaultHeartbeatTx', 'Heir timelock reset'); state.heartbeatAt = new Date().toISOString(); save(); toast('Heartbeat sent (-0.01 GRAPH). Heir timelock reset.'); });
-
-const rotate = guard(async (roster, why) => {
-  if (!state.vaultCreated) throw new Error('Create your vault first.');
-  const k = Math.min(Number(ui.k) || 2, roster.length);
-  if (roster.length > tier().maxGuardians) throw new Error(tier().name + ' allows up to ' + tier().maxGuardians + ' guardians.');
-  if (roster.length < 2) throw new Error('Need at least 2 guardians.');
-  E.chargeTx(state, 'VaultKeyRotateTx', why);
-  const old = devKey();
-  const fresh = E.generateVaultKey();
-  for (const d of state.docs) {   // re-encrypt everything under the new key
-    const plain = await E.decryptBytesAesGcm(E.base64ToBytes(d.ciphertextB64), d.ivHex, old);
-    const enc = await E.encryptBytesAesGcm(plain, fresh);
-    d.ivHex = enc.ivHex; d.ciphertextB64 = E.bytesToBase64(enc.ciphertext);
-  }
-  unlocked.clear();
-  state.deviceKeyHex = E.bytesToHex(fresh);
-  await issueShares(fresh, k, roster);
-  save();
-  toast('New key + ' + k + '-of-' + roster.length + ' shares issued (-0.50 GRAPH). Old shares no longer work.');
-});
-const addGuardian = () => {
-  if (!ui.gLabel.trim()) return toast('Name the guardian first.', true);
-  rotate(state.guardians.map((g) => ({ label: g.label, role: g.role })).concat([{ label: ui.gLabel.trim(), role: ui.gRole }]), 'Guardian added: ' + ui.gLabel.trim());
-  ui.gLabel = '';
+/* ---------- icons ---------- */
+const ICONS = {
+  home: '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  card: '<rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+  heart: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  search: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+  sun: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
+  trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
+  key: '<circle cx="8" cy="15" r="5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
+  phone: '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+  user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
 };
-const removeGuardian = (i) => rotate(state.guardians.filter((_, j) => j !== i).map((g) => ({ label: g.label, role: g.role })), 'Guardian removed');
-const lines = (t) => t.split(/\s+/).filter(Boolean);
-const heirClaim = guard(async () => {
-  const key = await E.recoverVaultKey(lines(ui.claimShares), state.keyFingerprint);
-  E.chargeTx(state, 'VaultHeirClaimTx', 'Heir claim with ' + lines(ui.claimShares).length + ' shares');
-  for (const d of state.docs) {
-    const bytes = await E.decryptBytesAesGcm(E.base64ToBytes(d.ciphertextB64), d.ivHex, key);
-    unlocked.set(d.id, { bytes, mime: d.mime });
-  }
+const ic = (n, cls = '') => '<svg class="ic ' + cls + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[n] || '') + '</svg>';
+
+/* ---------- storage ---------- */
+let state = load();
+function load() {
+  try { const s = JSON.parse(localStorage.getItem(C.STATE_KEY) || 'null'); if (s && s.v === 2) return Object.assign(C.newState(), s); } catch { /* fall through */ }
+  return C.newState();
+}
+const save = () => { try { localStorage.setItem(C.STATE_KEY, JSON.stringify(state)); } catch { toast('Your phone is out of space for saving. Free some up and try again.'); } };
+const flag = (k) => localStorage.getItem('vk_' + k);
+const setFlag = (k, v) => localStorage.setItem('vk_' + k, v);
+
+const DB = 'vk_files';
+function db() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('blobs');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idb(mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => { const t = d.transaction('blobs', mode); const req = fn(t.objectStore('blobs')); t.oncomplete = () => { d.close(); res(req && req.result); }; t.onerror = () => rej(t.error); });
+}
+const putBlob = (id, bytes) => idb('readwrite', (s) => s.put(bytes, id));
+const getBlob = (id) => idb('readonly', (s) => s.get(id));
+const delBlob = (id) => idb('readwrite', (s) => s.delete(id));
+
+function vaultKey(create) {
+  let hex = localStorage.getItem(C.DEVICE_KEY);
+  if (!hex && create) { hex = E.bytesToHex(E.generateVaultKey()); localStorage.setItem(C.DEVICE_KEY, hex); }
+  return hex ? E.hexToBytes(hex) : null;
+}
+async function ensureKey() {
+  const key = vaultKey(true);
+  if (!state.keyFingerprint) { state.keyFingerprint = await E.keyFingerprint(key); save(); }
+  return key;
+}
+
+/* ---------- core actions (real crypto) ---------- */
+async function lockDocument({ title, cat, name, mime, bytes }) {
+  const key = await ensureKey();
+  const digest = await E.sha256Hex(bytes);
+  const enc = await E.encryptBytesAesGcm(bytes, key);
+  const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  await putBlob(id, enc.ciphertext);
+  state.docs.unshift({ id, title, cat, name, mime, size: bytes.length, at: new Date().toISOString(), iv: enc.ivHex, digest });
   save();
-  toast('Heir claim accepted (-0.50 GRAPH). ' + state.docs.length + ' document(s) opened in the Documents tab.');
-});
-const loseDevice = () => { state.deviceKeyHex = null; unlocked.clear(); save(); toast('Device key wiped (simulated lost phone). Restore with your guardians’ shares.'); render(); };
-const restoreDevice = guard(async () => {
-  const key = await E.recoverVaultKey(lines(ui.claimShares), state.keyFingerprint);
-  E.chargeTx(state, 'VaultRestoreTx', 'Device restore');
-  state.deviceKeyHex = E.bytesToHex(key);
-  save();
-  toast('Device restored (-0.50 GRAPH). Vault is usable again.');
-});
-const downloadKit = guard(async () => {
-  if (!state.vaultCreated) throw new Error('Create your vault first.');
-  const kit = E.buildRecoveryKit({ ownerLabel: ui.owner, stakedCarb: state.stakedCarb, threshold: state.threshold, guardians: state.guardians, keyFingerprintHex: state.keyFingerprint, docs: state.docs, includeEncrypted: ui.kitEncrypted });
-  download('vault-and-key-recovery-kit.json', JSON.stringify(kit, null, 2), 'application/json');
-  toast('Recovery kit downloaded. It contains no keys or shares — store it offline.');
-});
-const recoverKit = guard(async () => {
-  if (!kitFileText) throw new Error('Choose your recovery kit file first.');
-  recovered = await E.recoverFromKit(JSON.parse(kitFileText), lines(ui.kitShares));
-  if (!recovered.length) throw new Error('This kit has no embedded documents. Re-download it with encrypted documents included.');
-  toast('Recovered ' + recovered.length + ' document(s) offline. No GRAPH used.');
-});
-const sealPhotos = guard(async () => {
-  if (!tier().photoEnabled) throw new Error('Photo Cold Drive needs a Family Archive Pass (50 CARB) or Estate Vault Pass (250 CARB).');
-  if (!pendingPhotos.length) throw new Error('Choose photos first.');
-  if (pendingPhotos.length > E.PHOTO_BATCH_MAX) throw new Error('A batch holds up to 1,000 photos.');
-  E.chargeTx(state, 'PhotoBatchSealTx', pendingPhotos.length + ' photo(s)');
-  const leaves = []; let total = 0;
-  for (const f of pendingPhotos) {
-    const plain = new Uint8Array(await f.arrayBuffer());
-    const enc = await E.encryptBytesAesGcm(plain, devKey());
-    leaves.push(await E.sha256Hex(enc.ciphertext));
-    total += plain.length;
-    photos.push({ name: f.name, url: URL.createObjectURL(f) });
-  }
-  state.photoBatches.push({ count: pendingPhotos.length, bytes: total, root: await E.merkleRoot(leaves), sealedAt: blockLabel() });
-  pendingPhotos = [];
-  save();
-  toast('Batch sealed (-0.25 GRAPH). Merkle root anchored (simulated). Browsing stays free.');
-});
-const faucet = () => { state.graph = E.fromAtomic(E.toAtomic(state.graph) + E.toAtomic(5)); save(); toast('Added 5.00 demo GRAPH (prototype only — real GRAPH comes from the starter bundle and staking).'); render(); };
-const resetAll = () => { if (confirm('Erase all prototype data on this device?')) { localStorage.removeItem(E.STORAGE_KEY); state = E.newState(); sessionShares = []; unlocked.clear(); photos.length = 0; selectedPass = 'document'; tab = 'start'; render(); } };
+  return id;
+}
+async function openDocument(id) {
+  const d = state.docs.find((x) => x.id === id);
+  const key = vaultKey(false);
+  const ct = await getBlob(id);
+  if (!d || !key || !ct) throw new Error('missing');
+  const plain = await E.decryptBytesAesGcm(ct, d.iv, key);
+  if ((await E.sha256Hex(plain)) !== d.digest) throw new Error('changed');
+  return { d, plain };
+}
+async function makeShares() {
+  const people = C.namedPeople(state);
+  if (people.length < 2) throw new Error('people');
+  const k = C.effectiveK(state);
+  const key = await ensureKey();
+  const shares = E.splitSecret(key, k, people.length);
+  const back = E.combineShares(shares.slice(0, k));
+  if (E.bytesToHex(back) !== E.bytesToHex(key)) throw new Error('selfcheck');
+  return { people, k, key, shares };
+}
+function download(name, data, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+async function saveRecoverySheet() {
+  let g;
+  try { g = await makeShares(); } catch (e) { toast(e.message === 'people' ? 'Add at least 2 trusted people first.' : 'Something went wrong. Please try again.'); return false; }
+  const date = new Date().toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
+  const sheetId = state.keyFingerprint.slice(0, 6).toUpperCase() + '-' + Date.now().toString(36).slice(-4).toUpperCase();
+  const html = C.buildRecoverySheetHtml({ owner: state.ownerName, people: g.people.map((p, i) => ({ name: p.name.trim(), role: p.role, code: E.encodeShare(g.shares[i], g.k) })), k: g.k, date, sheetId });
+  download('Vault-and-Key-Family-Recovery-Sheet.html', html, 'text/html');
+  // Encrypted backup travels with the sheet so a new phone can restore.
+  const docs = [];
+  for (const d of state.docs) { const ct = await getBlob(d.id); if (ct) docs.push({ id: d.id, title: d.title, name: d.name, mime: d.mime, iv_hex: d.iv, ciphertext_b64: E.bytesToBase64(ct), digest_sha256: d.digest }); }
+  const kit = { schema: 'vault-and-key.backup.v1', product: 'Vault & Key', created: new Date().toISOString(), vault_key_fingerprint: state.keyFingerprint, needed: g.k, documents: docs };
+  setTimeout(() => download('Vault-and-Key-Encrypted-Backup.json', JSON.stringify(kit), 'application/json'), 400);
+  state.sheetAt = new Date().toISOString(); state.sheetSig = C.peopleSig(state); save();
+  return true;
+}
+
+/* ---------- UI state ---------- */
+let tab = 'home', filter = 'all', query = '', modal = null, deferredPrompt = null, selectedPlan = 'family', viewUrl = null;
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+if (isStandalone() && !state.installed) { state.installed = true; save(); }
+
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 3200);
+}
+function currentTheme() { return C.normaliseTheme(flag('theme')); }
+function applyTheme() {
+  const t = currentTheme();
+  document.documentElement.dataset.theme = t;
+  $('meta[name=theme-color]').setAttribute('content', C.THEMES[t].themeColor);
+  $$('[data-theme-pick]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themePick === t)));
+}
+const schemePills = () => Object.entries(C.THEMES).map(([id, t]) => '<button class="pill" data-theme-pick="' + id + '" aria-pressed="false">' + t.label + '</button>').join('');
 
 /* ---------- views ---------- */
-function metrics() {
-  const t = tier();
-  const items = [
-    ['Vault Pass', state.passId ? t.name : 'None yet', state.stakedCarb + ' CARB staked'],
-    ['GRAPH fuel', g2(state.graph), state.starterGraphGranted ? 'incl. ' + g2(state.starterGraphGranted) + ' starter' : 'pay-per-action fuel'],
-    ['Documents sealed', String(state.docs.length), t.id === 'document' ? 'of 50' : 'unlimited'],
-    ['Key shares', state.guardians.length ? state.threshold.k + '-of-' + state.threshold.n : '—', state.vaultCreated ? 'fingerprint ' + state.keyFingerprint.slice(0, 8) : 'created with your vault'],
-  ];
-  $('#status').innerHTML = items.map((m) => '<div class="card metric"><div class="l">' + esc(m[0]) + '</div><div class="v">' + esc(m[1]) + '</div><div class="s">' + esc(m[2]) + '</div></div>').join('');
+function docRow(d, withActions) {
+  const cat = C.categoryOf(d.cat);
+  return '<li class="doc"><span class="doc-ic">' + ic(cat.icon) + '</span><div class="doc-main"><strong>' + esc(d.title) + '</strong><span class="muted">' + esc(cat.short || cat.label) + ' · Locked ' + C.formatDate(d.at) + ' · ' + C.formatSize(d.size) + '</span></div>' +
+    (withActions ? '<div class="doc-actions"><button class="btn small primary" data-a="open-doc" data-id="' + d.id + '">Open</button><button class="btn small ghost" data-a="remove-doc" data-id="' + d.id + '" aria-label="Remove ' + esc(d.title) + '">' + ic('trash') + '<span>Remove</span></button></div>'
+      : '<button class="btn small ghost" data-a="open-doc" data-id="' + d.id + '">Open</button>') + '</li>';
 }
-const TABS = [['start', 'Get Started'], ['docs', 'Documents'], ['keys', 'Keys & Recovery'], ['photos', 'Photo Cold Drive'], ['ledger', 'Audit & Burn Ledger']];
-function tabs() {
-  $('#tabs').innerHTML = TABS.map((t) => '<button class="tab' + (t[0] === tab ? ' active' : '') + '" data-a="tab" data-v="' + t[0] + '" type="button">' + t[1] + '</button>').join('');
+function welcome() {
+  if (flag('welcome_dismissed')) return '';
+  const cards = [['lock', 'Lock life’s important papers on your device'], ['users', 'Choose 2–3 trusted people so your family is never locked out'], ['card', 'Pay simply in AUD — no crypto or tech skills needed']];
+  return '<section class="welcome card" aria-label="Welcome"><h2>Welcome to Vault &amp; Key</h2><ol class="w-list">' +
+    cards.map((c, i) => '<li><span class="w-n">' + (i + 1) + '</span><span class="w-ic">' + ic(c[0]) + '</span><span>' + c[1] + '</span></li>').join('') +
+    '</ol><button class="btn primary block" data-a="dismiss-welcome">Got it</button></section>';
 }
-function viewStart() {
-  const passes = Object.values(E.PASSES).map((p) => {
-    const q = E.quoteAudVaultPass(p.carb);
-    const blurb = p.id === 'document' ? 'Up to 50 critical documents, heir timelock, offline recovery kit.' : p.id === 'family' ? '250 GB Photo Cold Drive + up to 5 guardians.' : '2 TB Photo Cold Drive + up to 7 guardians (M-of-N).';
-    return '<button class="card pass' + (selectedPass === p.id ? ' sel' : '') + '" data-a="pass" data-v="' + p.id + '" type="button"><b>' + p.name + '</b><div class="price">' + (state.mode === 'family' ? aud(q.totalAud) : p.carb + ' CARB') + '</div><div class="muted" style="font-size:.8rem">' + p.carb + ' CARB staked' + (p.photoQuotaGb ? ' · ' + (p.photoQuotaGb >= 1024 ? '2 TB' : p.photoQuotaGb + ' GB') + ' photos' : '') + '</div><div style="font-size:.84rem;margin-top:6px">' + blurb + '</div></button>';
-  }).join('');
-  const p = E.PASSES[selectedPass];
-  const q = E.quoteAudVaultPass(p.carb);
-  const family = state.mode === 'family';
-  const founder = state.accountClass === 'FounderNonStakeable';
-  let checkoutHtml;
-  if (family) {
-    checkoutHtml = '<h3>Your quote (' + p.name + ')</h3><div class="tablewrap"><table><tr><td>' + p.carb + ' CARB (staked for you)</td><td>' + aud(q.carbAud) + '</td></tr><tr><td>1.00 GRAPH Day-0 starter fuel</td><td>' + aud(q.starterGraphAud) + '</td></tr><tr><td>Licensed on-ramp fee (2.5%)</td><td>' + aud(q.onRampFeeAud) + '</td></tr><tr><td><b>Total</b></td><td><b>' + aud(q.totalAud) + '</b></td></tr></table></div>' +
-      '<p class="muted" style="font-size:.8rem">Illustrative rates (A$5.00 / CARB, A$0.50 / GRAPH). The 1.00 GRAPH bridges the 48 h staking warm-up so you can create your vault, seal ten documents and test an unlock on minute one.</p>' +
-      '<div class="row"><button class="btn primary" data-a="checkout" type="button"' + (founder ? ' disabled' : '') + '>' + (state.passId ? 'Pay again / upgrade (simulated)' : 'Pay ' + aud(q.totalAud) + ' with card or bank transfer (simulated)') + '</button></div>' +
-      '<div class="note">One click, simulated. In production a licensed third-party on-ramp collects payment and ID checks on its own page — Vault & Key never sees your card, bank or ID details.</div>';
-  } else {
-    checkoutHtml = '<h3>Direct CARB mode</h3><p class="muted" style="font-size:.88rem">You already hold CARB. Stake ' + p.carb + ' CARB from your own wallet. Direct mode has no starter fuel: GRAPH starts after the 48 h warm-up.</p><div class="row"><button class="btn primary" data-a="stake" type="button"' + (founder ? ' disabled' : '') + '>Stake ' + p.carb + ' CARB (simulated)</button>' +
-      '<button class="btn" data-a="warmup" type="button"' + (state.stakedCarb ? '' : ' disabled') + '>Fast-forward 48 h warm-up + first claim</button>' +
-      '<button class="btn" data-a="mkvault" type="button"' + (state.stakedCarb && !state.vaultCreated ? '' : ' disabled') + '>Create vault (-0.10 GRAPH)</button></div>';
-  }
-  const wallet = walletOpen ? '<pre>' + esc(JSON.stringify({ wallet: 'carb1… non-custodial embedded wallet (you hold the keys)', custody: 'self — passkey + Offline Family Recovery Kit', staked_carb: state.stakedCarb, graph_balance: state.graph, key_fingerprint: state.keyFingerprint, exit: 'Export any time; standard ' + E.UNBONDING_DAYS + '-day unbonding applies to staked CARB' }, null, 2)) + '</pre>' : '';
-  return '<div class="card"><h2>Protect what matters most</h2><p class="muted">Seal wills, deeds and certificates with encryption that stays safe even against future quantum computers — and split the key between people you trust, so your family is never locked out.</p>' +
-    '<div class="row"><label>Mode<select data-a="mode"><option value="family"' + (family ? ' selected' : '') + '>Family Mode (pay in AUD)</option><option value="direct"' + (!family ? ' selected' : '') + '>Direct CARB Mode (Pro)</option></select></label>' +
-    '<label>Your name (for the recovery kit)<input type="text" data-a="owner" value="' + esc(ui.owner) + '" placeholder="e.g. The Kenny Family"></label></div></div>' +
-    '<div class="grid c3">' + passes + '</div><div class="card">' + checkoutHtml +
-    '<div class="row"><label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" data-a="pro"' + (proMode ? ' checked' : '') + '> Pro options (account class)</label>' +
-    (proMode ? '<label>Account class (invariant I7)<select data-a="class"><option value="Public"' + (!founder ? ' selected' : '') + '>Public</option><option value="FounderNonStakeable"' + (founder ? ' selected' : '') + '>Founder allocation (non-stakeable)</option></select></label>' : '') + '</div>' +
-    (founder ? '<div class="note warn">Founder allocation is non-stakeable (I7), so it cannot buy or hold a Vault Pass.</div>' : '') + '</div>' +
-    '<div class="card"><h3 style="margin-top:0">Before you start — plain English</h3><ul class="plain"><li>Vault & Key holds no money and no keys for you. Zero team custody of fiat or keys.</li><li>Leaving: export your wallet any time. Staked CARB takes the standard ' + E.UNBONDING_DAYS + '-day unbonding period to release.</li><li>No promises about yield or price. CARB and GRAPH can go up or down; GRAPH is fuel, not an investment.</li><li>Prototype: payments and blockchain actions here are simulated. Not financial or legal advice — get a solicitor for your will.</li></ul>' +
-    '<div class="row"><label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" data-a="wallet"' + (walletOpen ? ' checked' : '') + '> View / Export Underlying Carbyne Wallet</label></div>' + wallet + '<div class="row"><button class="btn small" data-a="faucet" type="button">Add 5.00 demo GRAPH (prototype only)</button><button class="btn small" data-a="reset" type="button">Reset prototype data</button></div></div>';
+function homeView() {
+  const s = state, r = C.readiness(s), docs = s.docs.length, ppl = C.namedPeople(s).length;
+  const protectedNow = docs > 0;
+  return welcome() +
+    '<section class="card status ' + (protectedNow ? 'ok' : '') + '"><span class="status-ic">' + ic('shield') + '</span><div><h2>' + (protectedNow ? 'Your Family Vault is Protected' : 'Your Family Vault is Ready') + '</h2>' +
+    '<p class="muted">' + (protectedNow ? 'Everything you lock stays private on your device.' : 'Lock your first document to start protecting it.') + '</p>' +
+    '<div class="badges"><span class="badge">' + ic('lock') + docs + ' locked document' + (docs === 1 ? '' : 's') + '</span><span class="badge">' + ic('users') + ppl + ' trusted ' + (ppl === 1 ? 'person' : 'people') + '</span></div></div></section>' +
+    '<button class="btn primary big block" data-a="open-lock">' + ic('plus') + ' Lock a Document</button>' +
+    '<section class="card"><div class="row"><h2>Family readiness</h2><span class="muted">' + r.done + ' of ' + r.total + '</span></div><div class="bar"><i style="width:' + (r.done / r.total * 100) + '%"></i></div><ul class="checks">' +
+    r.items.map((i) => '<li class="' + (i.done ? 'done' : '') + '"><span class="tick">' + (i.done ? ic('check') : '') + '</span><span class="grow">' + i.label + '</span>' + (i.done ? '' : '<button class="btn small" data-a="' + i.action + '">' + i.cta + '</button>') + '</li>').join('') + '</ul></section>' +
+    '<section class="card"><div class="row"><h2>Recently locked</h2>' + (docs ? '<button class="link" data-a="tab" data-t="vault">See all</button>' : '') + '</div>' +
+    (docs ? '<ul class="docs">' + s.docs.slice(0, 3).map((d) => docRow(d, false)).join('') + '</ul>' : '<p class="empty">Nothing locked yet. Tap <strong>Lock a Document</strong> above — you can even try a sample.</p>') + '</section>';
 }
-function viewDocs() {
-  const rows = state.docs.map((d) => {
-    const u = unlocked.get(d.id);
-    let body = '';
-    if (u) {
-      const isText = /^text\//.test(d.mime) || /\.(txt|md|json|csv)$/i.test(d.title);
-      body = (isText ? '<pre>' + esc(new TextDecoder().decode(u.bytes).slice(0, 1500)) + '</pre>' : '') + '<div class="row"><button class="btn small" data-a="save" data-v="' + d.id + '" type="button">Download decrypted</button><button class="btn small" data-a="relock" data-v="' + d.id + '" type="button">Re-lock (0 GRAPH)</button></div>';
-    }
-    return '<div class="card"><div class="row" style="margin:0;justify-content:space-between"><div><b>' + esc(d.title) + '</b><div class="muted" style="font-size:.8rem">' + esc(d.category) + ' · ' + d.sizeBytes + ' B · ' + esc(d.policy) + '</div><div class="muted" style="font-size:.72rem">sha256 ' + d.digest.slice(0, 16) + '… · ' + d.sealedAt + '</div></div><span class="pill ' + (u ? 'open' : 'sealed') + '">' + (u ? 'Unlocked' : 'Sealed') + '</span></div>' +
-      '<div class="row">' + (u ? '' : '<button class="btn small" data-a="unlock" data-v="' + d.id + '" type="button">Unlock (-0.10 GRAPH)</button>') + '<button class="btn small" data-a="manifest" data-v="' + d.id + '" type="button">Manifest</button></div>' + body + '</div>';
-  }).join('');
-  const sel = state.docs.find((d) => d.id === ui.manifestDoc);
-  const man = sel ? '<div class="card"><h3 style="margin-top:0">On-chain manifest — ~204 B CARBYNE-VAULT-V1</h3><pre>' + esc(JSON.stringify(E.buildVaultManifest({ id: sel.id, title: sel.title, category: sel.category, digestHex: sel.digest, sizeBytes: sel.sizeBytes, policy: sel.policy }), null, 2)) + '</pre><p class="muted" style="font-size:.8rem">Only this small record goes on-chain. Your file never does.</p></div>' : '';
-  return '<div class="card"><h2>Document Vault</h2><p class="muted">Pick a file, choose what it is, and seal it. It is encrypted on this device with AES-256-GCM before anything else happens. Sealing costs 0.05 GRAPH; unlocking 0.10; re-locking on this device is free.</p>' +
-    '<div class="grid c2"><label>Document type<select data-a="category">' + E.DOC_CATEGORIES.map((c) => '<option' + (c === ui.category ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
-    '<label>Heir policy<select data-a="policy">' + ['12-month heir timelock', '6-month heir timelock', '24-month heir timelock', 'Guardian threshold only'].map((c) => '<option' + (c === ui.policy ? ' selected' : '') + '>' + c + '</option>').join('') + '</select></label></div>' +
-    '<label style="margin-top:10px">File (max 1.5 MB in this prototype)<input type="file" data-a="files"></label>' +
-    '<div class="row"><button class="btn primary" data-a="seal" type="button">Seal document (-0.05 GRAPH)</button><button class="btn" data-a="beat" type="button">Send Heir Heartbeat (-0.01 GRAPH)</button></div>' +
-    (state.heartbeatAt ? '<p class="muted" style="font-size:.8rem">Last heartbeat: ' + new Date(state.heartbeatAt).toLocaleString('en-AU') + '</p>' : '') +
-    '<div class="note">Your files never leave this device in this prototype. Documents are sealed with a key held by your device, and that key is split among your guardians (Keys & Recovery).</div></div>' + (rows || '<div class="card muted">No documents sealed yet.</div>') + man;
+function vaultView() {
+  const list = C.filterDocs(state.docs, filter, query);
+  return '<h1 class="title">Your Vault</h1><label class="search">' + ic('search') + '<input id="q" type="search" placeholder="Search your documents" value="' + esc(query) + '" aria-label="Search your documents" autocomplete="off"></label>' +
+    '<div class="pills" role="tablist">' + C.FILTERS.map((f) => '<button class="pill ' + (filter === f.id ? 'on' : '') + '" data-a="filter" data-f="' + f.id + '">' + f.label + '</button>').join('') + '</div>' +
+    '<div id="doc-list">' + docListHtml(list) + '</div><button class="btn primary big block" data-a="open-lock">' + ic('plus') + ' Lock a Document</button>';
 }
-function viewKeys() {
-  const t = tier();
-  const roster = state.guardians.map((g, i) => '<tr><td>' + esc(g.label) + '</td><td>' + esc(g.role) + '</td><td>#' + g.x + '</td><td>' + g.fingerprint + '</td><td><button class="btn small" data-a="rmg" data-v="' + i + '" type="button">Remove</button></td></tr>').join('');
-  const shares = sessionShares.length ? '<div class="note warn">Save each share with the person it belongs to <b>now</b>. They are shown only once and are never stored by this app.</div>' + sessionShares.map((s) => '<div class="card"><b>' + esc(s.label) + '</b> <span class="muted">(' + esc(s.role) + ')</span><div class="share">' + s.enc + '</div><div class="row"><button class="btn small" data-a="copy" data-v="' + s.enc + '" type="button">Copy</button><button class="btn small" data-a="saveshare" data-v="' + esc(s.label) + '|' + s.enc + '" type="button">Download</button></div></div>').join('') : '';
-  const kOpts = [2, 3, 4, 5, 6, 7].filter((k) => k <= Math.max(2, state.guardians.length)).map((k) => '<option' + (String(k) === ui.k ? ' selected' : '') + '>' + k + '</option>').join('');
-  return '<div class="card"><h2>Key Storage — Guardian Key-Shares</h2><p class="muted">Your vault key is split into shares using GF(256) Shamir secret sharing. Any ' + state.threshold.k + ' of your ' + state.threshold.n + ' guardians can open the vault together; fewer than ' + state.threshold.k + ' learn nothing.</p>' +
-    (state.vaultCreated ? '<div class="tablewrap"><table><tr><th>Guardian</th><th>Role</th><th>Share</th><th>Fingerprint</th><th></th></tr>' + roster + '</table></div>' +
-    '<h3>Add or rotate guardians (VaultKeyRotateTx, -0.50 GRAPH)</h3><div class="grid c3"><label>Name<input type="text" data-a="glabel" value="' + esc(ui.gLabel) + '" placeholder="e.g. Aunt Sam"></label><label>Role<select data-a="grole">' + ['Family', 'Solicitor', 'Hardware', 'Friend'].map((r) => '<option' + (r === ui.gRole ? ' selected' : '') + '>' + r + '</option>').join('') + '</select></label><label>Shares needed (K)<select data-a="k">' + kOpts + '</select></label></div>' +
-    '<div class="row"><button class="btn" data-a="addg" type="button">Add guardian + re-issue shares</button><button class="btn" data-a="rotate" type="button">Rotate key + re-issue shares</button></div><p class="muted" style="font-size:.78rem">' + esc(t.name) + ' allows up to ' + t.maxGuardians + ' guardians. Rotation makes a brand-new key and re-encrypts your documents; every old share stops working.</p>' : '<div class="note">Create your vault first (Get Started) to issue guardian shares.</div>') + '</div>' + shares +
-    (state.vaultCreated ? '<div class="card"><h2>Heir Claim & Device Restore</h2><p class="muted">Paste ' + state.threshold.k + ' guardian shares (one per line). The app checks them against your vault fingerprint.</p><label>Key shares<textarea data-a="claim" placeholder="VKS1-2-01-…">' + esc(ui.claimShares) + '</textarea></label>' +
-    '<div class="row"><button class="btn primary" data-a="heir" type="button">Heir Claim (-0.50 GRAPH)</button><button class="btn" data-a="restore" type="button"' + (state.deviceKeyHex ? ' disabled' : '') + '>Device Restore (-0.50 GRAPH)</button><button class="btn small" data-a="lose" type="button"' + (state.deviceKeyHex ? '' : ' disabled') + '>Simulate lost phone</button></div></div>' +
-    '<div class="card"><h2>Offline Family Recovery Kit</h2><p class="muted">A file your spouse or heir can use without understanding crypto. It never contains a key or a share.</p>' +
-    '<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" data-a="kitenc"' + (ui.kitEncrypted ? ' checked' : '') + '> Include my encrypted documents (works fully offline)</label>' +
-    '<div class="row"><button class="btn primary" data-a="kit" type="button">Download recovery kit (0 GRAPH)</button></div><pre>' + esc(JSON.stringify(E.buildRecoveryKit({ ownerLabel: ui.owner, stakedCarb: state.stakedCarb, threshold: state.threshold, guardians: state.guardians, keyFingerprintHex: state.keyFingerprint, docs: state.docs, includeEncrypted: false }), null, 2).slice(0, 1400)) + '</pre>' +
-    '<h3>Recover from kit (offline, free)</h3><label>Recovery kit file<input type="file" accept=".json,application/json" data-a="kitfile"></label><label style="margin-top:8px">Key shares<textarea data-a="kitshares" placeholder="VKS1-2-01-…">' + esc(ui.kitShares) + '</textarea></label><div class="row"><button class="btn" data-a="recover" type="button">Recover documents</button></div>' +
-    recovered.map((r, i) => '<div class="row"><span>' + esc(r.title) + ' <span class="' + (r.digestOk ? 'ok' : 'bad') + '">' + (r.digestOk ? 'hash verified' : 'hash mismatch') + '</span></span><button class="btn small" data-a="saverec" data-v="' + i + '" type="button">Download</button></div>').join('') + '</div>' : '');
+function docListHtml(list) {
+  if (list.length) return '<ul class="docs card">' + list.map((d) => docRow(d, true)).join('') + '</ul>';
+  return '<div class="card empty">' + (state.docs.length ? 'No documents match. Try another word or category.' : 'Your vault is empty. Lock your first document to see it here.') + '</div>';
 }
-function viewPhotos() {
-  const t = tier();
-  const used = state.photoBatches.reduce((a, b) => a + b.bytes, 0);
-  const quota = t.photoQuotaGb * 1e9;
-  if (!t.photoEnabled) return '<div class="card"><h2>Photo Cold Drive <span class="pill">Phase 2 preview</span></h2><p class="muted">Encrypted, tamper-evident photo archive. Browsing your own photos on this device costs 0 GRAPH; sealing a batch of up to 1,000 photos costs 0.25 GRAPH and anchors one Merkle root on-chain.</p><div class="note">Included with the Family Archive Pass (50 CARB · 250 GB) and Estate Vault Pass (250 CARB · 2 TB). Your current pass: ' + esc(t.name) + '.</div></div>';
-  return '<div class="card"><h2>Photo Cold Drive <span class="pill">Phase 2 preview</span></h2><p class="muted">Quota: ' + (used / 1e6).toFixed(1) + ' MB of ' + (t.photoQuotaGb >= 1024 ? '2 TB' : t.photoQuotaGb + ' GB') + ' (' + t.name + '). Browsing is free (0 GRAPH).</p><label>Choose photos<input type="file" accept="image/*" multiple data-a="photos"></label><div class="row"><button class="btn primary" data-a="sealphotos" type="button">Seal batch (-0.25 GRAPH)</button></div>' +
-    (photos.length ? '<div class="thumbs">' + photos.map((p) => '<img alt="' + esc(p.name) + '" src="' + p.url + '">').join('') + '</div>' : '') + '</div>' +
-    (state.photoBatches.length ? '<div class="card"><h3 style="margin-top:0">Sealed batches</h3><div class="tablewrap"><table><tr><th>Photos</th><th>Size</th><th>Merkle root</th><th>Anchor</th></tr>' + state.photoBatches.map((b) => '<tr><td>' + b.count + '</td><td>' + (b.bytes / 1e6).toFixed(2) + ' MB</td><td>' + b.root.slice(0, 20) + '…</td><td>' + b.sealedAt + '</td></tr>').join('') + '</table></div></div>' : '');
+function familyView() {
+  const s = state, n = C.namedPeople(s).length, k = C.effectiveK(s), kopts = [];
+  for (let i = 2; i <= Math.max(2, n); i++) kopts.push(i);
+  const cur = C.sheetIsCurrent(s);
+  return '<h1 class="title">Trusted People &amp; Family Backup</h1><p class="lead">Pick people you trust. If you ever lose your phone or pass away, any <strong>' + k + '</strong> of them can unlock your vault together — never just 1 person alone.</p>' +
+    '<label class="field"><span>Your name <em class="muted">(shown on the recovery sheet)</em></span><input data-in="owner" value="' + esc(s.ownerName) + '" placeholder="e.g. Margaret Smith" autocomplete="name"></label>' +
+    '<ul class="people">' + s.people.map((p) => '<li class="card person ' + (p.name.trim() ? 'set' : '') + '"><span class="avatar">' + (p.name.trim() ? esc(p.name.trim()[0].toUpperCase()) : ic('user')) + '</span><div class="grow"><span class="muted">' + esc(p.role) + '</span><input data-in="person" data-id="' + p.id + '" value="' + esc(p.name) + '" placeholder="Tap to add a name" aria-label="Name for ' + esc(p.role) + '" autocomplete="off"></div>' +
+      '<button class="icon-btn" data-a="remove-person" data-id="' + p.id + '" aria-label="Remove ' + esc(p.role) + '">' + ic('x') + '</button></li>').join('') + '</ul>' +
+    (s.people.length < 6 ? '<button class="btn block" data-a="add-person">' + ic('plus') + ' Add person</button>' : '') +
+    '<section class="card"><h2>How many must agree to unlock?</h2><div class="pills">' + (n >= 2 ? kopts.map((o) => '<button class="pill ' + (o === k ? 'on' : '') + '" data-a="set-k" data-k="' + o + '">' + o + ' of ' + n + '</button>').join('') : '<span class="muted">Name at least 2 trusted people first.</span>') + '</div></section>' +
+    '<section class="card"><h2>Family Recovery Sheet</h2><p class="muted">A printable sheet with one page for each trusted person, plus an encrypted backup of your vault.</p>' + (cur ? '<p class="note ok">' + ic('check') + ' Saved ' + C.formatDate(s.sheetAt) + '. Up to date.</p>' : s.sheetAt ? '<p class="note warn">You changed your people since you last saved. Please save a new sheet — old sheets will stop working.</p>' : '') +
+    '<button class="btn primary block" data-a="save-sheet">' + ic('download') + ' Save Family Recovery Sheet</button>' +
+    '<button class="btn block" data-a="demo-unlock">' + ic('key') + ' Try a Family Unlock</button>' +
+    '<button class="link center" data-a="restore">Restore on a new phone</button></section>';
 }
-function viewLedger() {
-  const tot = E.totalsOf(state.ledger);
-  const rows = state.ledger.slice().reverse().map((e) => '<tr><td>' + e.n + '</td><td>' + e.tx + '</td><td>' + g2(e.fee) + '</td><td>' + g4(e.burnedGraph) + '</td><td>' + g4(e.carbVaultGraph) + '</td><td>' + g4(e.validatorGraph) + '</td><td class="muted">' + esc(e.note) + '</td></tr>').join('');
-  return '<div class="card"><h2>On-chain audit & 50/30/20 burn ledger</h2><p class="muted">Every vault action pays a GRAPH fee: 50% burned instantly, 30% to the quarterly CARB Burn Vault, 20% to validators and delegators. (Simulated.)</p><div class="grid c3"><div><div class="muted" style="font-size:.75rem">Total fees</div><b>' + g2(E.fromAtomic(tot.fees)) + ' GRAPH</b></div><div><div class="muted" style="font-size:.75rem">Burned now (50%)</div><b class="graph">' + g4(E.fromAtomic(tot.burn)) + '</b></div><div><div class="muted" style="font-size:.75rem">CARB Burn Vault (30%) / Validators (20%)</div><b>' + g4(E.fromAtomic(tot.vault)) + ' / ' + g4(E.fromAtomic(tot.validators)) + '</b></div></div>' +
-    (rows ? '<div class="tablewrap"><table><tr><th>#</th><th>Action</th><th>Fee</th><th>Burn 50%</th><th>Vault 30%</th><th>Valid. 20%</th><th>Note</th></tr>' + rows + '</table></div>' : '<div class="note">No actions yet — your first vault action will appear here.</div>') + '</div>' +
-    '<div class="card"><h3 style="margin-top:0">Fee schedule (v1.1)</h3><div class="tablewrap"><table>' + Object.entries(E.VAULT_FEES).map(([k, v]) => '<tr><td>' + k + '</td><td>' + g2(v) + ' GRAPH</td></tr>').join('') + '</table></div></div>';
-}
-function render() {
-  metrics(); tabs();
-  const views = { start: viewStart, docs: viewDocs, keys: viewKeys, photos: viewPhotos, ledger: viewLedger };
-  $('#view').innerHTML = views[tab]();
-  const ledgerTail = tab !== 'ledger' && state.ledger.length ? '<div class="card"><b>Latest action:</b> ' + esc(state.ledger[state.ledger.length - 1].tx) + ' — ' + g2(state.ledger[state.ledger.length - 1].fee) + ' GRAPH (50% burned, 30% CARB Burn Vault, 20% validators). <button class="btn small" data-a="tab" data-v="ledger" type="button">Full ledger</button></div>' : '';
-  $('#view').insertAdjacentHTML('beforeend', ledgerTail);
+function planView() {
+  const cur = C.PLANS.find((p) => p.id === state.plan);
+  return '<h1 class="title">Simple Family Plans</h1><p class="lead">Pay in Australian dollars. No crypto accounts or tech setup required.</p>' +
+    (cur ? '<p class="note ok">' + ic('check') + ' Demo plan chosen: <strong>' + cur.name + '</strong> (no payment was taken)</p>' : '') +
+    '<div class="plans" role="radiogroup" aria-label="Plans">' + C.PLANS.map((p) => '<button class="card plan ' + (selectedPlan === p.id ? 'on' : '') + '" role="radio" aria-checked="' + (selectedPlan === p.id) + '" data-a="pick-plan" data-id="' + p.id + '">' +
+      (p.popular ? '<span class="tag">Most popular</span>' : '') + '<span class="radio"></span><div class="grow"><strong class="pname">' + p.name + '</strong><span class="muted">' + p.blurb + '</span></div><span class="price">' + C.aud(p.priceAud) + '<small>/month</small></span></button>').join('') + '</div>' +
+    '<button class="btn primary big block" data-a="checkout">Try Demo AUD Checkout</button><p class="fine">Demo preview — no real payment taken. Example prices only.</p>' +
+    '<section class="card install"><span class="status-ic">' + ic('phone') + '</span><div class="grow"><h2>Install Vault &amp; Key on Phone</h2><p class="muted">Add it to your home screen so it opens like any other app, even offline.</p></div></section>' +
+    '<button class="btn block" data-a="install">' + ic('download') + ' Install Vault &amp; Key on Phone</button>' +
+    '<p class="fine">Real payments will run through a licensed Australian payment partner, with a 14-day cancellation (cooling-off) window. Vault &amp; Key makes no investment promises.</p>' +
+    '<section class="card scheme"><h2>Colour scheme</h2><p class="muted">Choose how Vault &amp; Key looks.</p><div class="pills">' + schemePills() + '</div></section>' +
+    '<details class="card tech"><summary>How your vault stays safe (Technical details)</summary><div class="tech-body">' +
+    '<p><strong>On your device.</strong> Each document is encrypted with AES-256-GCM using a random 256-bit vault key before it is stored. In this preview the key and the encrypted files live in your browser’s private storage on this device.</p>' +
+    '<p><strong>Family recovery.</strong> The vault key is split with GF(256) Shamir threshold sharing into one share per trusted person. Any K shares rebuild the key; fewer than K reveal nothing. Your recovery sheet holds these shares.</p>' +
+    '<p><strong>Quantum-safe design.</strong> The Carbyne Vault protocol specifies ML-KEM-1024 (NIST FIPS 203) key wrapping alongside AES-256-GCM, with ML-DSA (FIPS 204) signatures, so vaults stay safe against future quantum computers. This preview runs the AES-256-GCM and threshold-recovery parts for real; ML-KEM wrapping is part of the full protocol, not yet in this preview.</p>' +
+    '<p><strong>Nothing stored on-chain.</strong> The protocol never puts raw files on the blockchain — only a short fingerprint (hash) of each sealed document. No blockchain activity happens in this preview.</p></div></details>';
 }
 
-/* ---------- events ---------- */
+/* ---------- modals ---------- */
+const sheet = (inner, label) => '<div class="overlay" data-a="close-bg"><div class="sheet" role="dialog" aria-modal="true" aria-label="' + esc(label) + '"><button class="icon-btn close" data-a="close" aria-label="Close">' + ic('x') + '</button>' + inner + '</div></div>';
+function lockModal() {
+  const m = modal;
+  if (m.done) return sheet('<div class="success"><span class="big-check">' + ic('check') + '</span><h2>Locked safely</h2><p class="muted">“' + esc(m.title) + '” is now private on this device. Only your vault can open it.</p><button class="btn primary block" data-a="close">Done</button><button class="btn block" data-a="open-lock">Lock another</button></div>', 'Locked');
+  if (m.step === 1) {
+    return sheet('<p class="step">Step 1 of 2</p><h2>What are you locking?</h2><div class="cats">' + C.CATEGORIES.map((c) => '<button class="cat ' + (m.cat === c.id ? 'on' : '') + '" data-a="pick-cat" data-id="' + c.id + '">' + ic(c.icon) + '<span>' + c.label + '</span></button>').join('') + '</div>' +
+      '<label class="btn primary block filebtn">' + ic('file') + ' Choose a file from this device<input id="file" type="file" hidden></label>' +
+      '<button class="btn block" data-a="use-sample">Or try a sample document</button>', 'Lock a document');
+  }
+  return sheet('<p class="step">Step 2 of 2</p><h2>Give it a friendly name</h2><p class="muted">' + ic('file', 'inl') + ' ' + esc(m.name) + ' · ' + C.formatSize(m.bytes.length) + '</p>' +
+    '<label class="field"><span>Name</span><input data-in="lock-title" value="' + esc(m.title) + '" maxlength="60" autocomplete="off"></label>' +
+    '<button class="btn primary big block" data-a="do-lock">' + ic('lock') + ' Lock Safely</button><button class="link center" data-a="back">Back</button>', 'Name your document');
+}
+function viewModal() {
+  const m = modal; const kind = /^image\//.test(m.d.mime) ? 'img' : /^text\//.test(m.d.mime) ? 'txt' : 'other';
+  const body = kind === 'img' ? '<img class="preview" src="' + viewUrl + '" alt="' + esc(m.d.title) + '">' : kind === 'txt' ? '<pre class="preview">' + esc(new TextDecoder().decode(m.plain)) + '</pre>' : '<p class="muted">Your document is unlocked and ready. Tap Download to save a copy.</p>';
+  return sheet('<h2>' + esc(m.d.title) + '</h2><p class="note ok">' + ic('check') + ' Unlocked on your device</p>' + body + '<button class="btn primary block" data-a="download-doc">' + ic('download') + ' Download</button><button class="btn block" data-a="close">Close</button>', m.d.title);
+}
+function demoModal() {
+  const m = modal, ppl = C.namedPeople(state), k = C.effectiveK(state);
+  if (ppl.length < 2) return sheet('<h2>Try a Family Unlock</h2><p class="muted">Add at least 2 trusted people on the Family tab first, then come back to try it.</p><button class="btn primary block" data-a="close">OK</button>', 'Try a family unlock');
+  return sheet('<h2>Try a Family Unlock</h2><p class="muted">Tap <strong>' + k + '</strong> trusted people to see them unlock the vault together.</p><div class="demo-people">' +
+    ppl.map((p, i) => '<button class="card person pick ' + (m.sel.includes(i) ? 'on' : '') + '" data-a="demo-pick" data-i="' + i + '"><span class="avatar">' + esc(p.name.trim()[0].toUpperCase()) + '</span><span class="grow"><strong>' + esc(p.name.trim()) + '</strong><span class="muted">' + esc(p.role) + '</span></span>' + (m.sel.includes(i) ? ic('check') : '') + '</button>').join('') + '</div>' +
+    (m.msg ? '<p class="note ' + (m.ok ? 'ok' : 'warn') + '">' + (m.ok ? ic('check') + ' ' : '') + m.msg + '</p>' : '') +
+    '<div class="row2"><button class="btn" data-a="demo-reset">Start again</button><button class="btn primary" data-a="close">Done</button></div>', 'Try a family unlock');
+}
+async function demoPick(i) {
+  const m = modal; if (m.ok) return;
+  m.sel = m.sel.includes(i) ? m.sel.filter((x) => x !== i) : [...m.sel, i];
+  const ppl = C.namedPeople(state), k = C.effectiveK(state);
+  m.ok = false;
+  if (m.sel.length === 0) m.msg = '';
+  else if (m.sel.length < k) {
+    let note = m.sel.length + ' of ' + k + ' — not enough yet. One person alone can never unlock the vault.';
+    if (m.sel.length >= 2) { // genuinely try combining too few shares
+      try { const g = await makeShares(); const wrong = E.combineShares(m.sel.map((x) => g.shares[x])); if (E.bytesToHex(wrong) === E.bytesToHex(g.key)) throw new Error('unexpected'); note += ' (We tried — the vault stayed locked.)'; } catch { /* ignore */ }
+    }
+    m.msg = note;
+  } else {
+    try {
+      const g = await makeShares();
+      const key = E.combineShares(m.sel.map((x) => g.shares[x]));
+      if ((await E.keyFingerprint(key)) !== state.keyFingerprint) throw new Error('mismatch');
+      let what = 'Vault unlocked.';
+      if (state.docs.length) { const doc = state.docs[0]; const ct = await getBlob(doc.id); const plain = await E.decryptBytesAesGcm(ct, doc.iv, key); what = 'Vault unlocked — “' + esc(doc.title) + '” opened (' + C.formatSize(plain.length) + ').'; }
+      m.ok = true; m.msg = esc(m.sel.map((x) => ppl[x].name.trim()).join(' and ')) + ' unlocked the vault together. ' + what;
+    } catch { m.msg = 'That did not work. Please try again.'; }
+  }
+  render();
+}
+function checkoutModal() {
+  const p = C.PLANS.find((x) => x.id === selectedPlan);
+  if (modal.done) return sheet('<div class="success"><span class="big-check">' + ic('check') + '</span><h2>Demo complete</h2><p class="muted"><strong>' + p.name + '</strong> chosen. This was a demo — nothing was charged and no payment details were collected.</p><button class="btn primary block" data-a="close">Done</button></div>', 'Demo complete');
+  return sheet('<h2>Demo checkout</h2><p class="note warn">Demo preview — no real payment taken. Please do not type any card details anywhere in this app.</p><div class="card summary"><strong>' + p.name + '</strong><span class="muted">' + p.blurb + '</span><ul class="plain">' + p.points.map((x) => '<li>' + ic('check', 'inl') + ' ' + x + '</li>').join('') + '</ul><div class="row"><span>Example price</span><strong>' + C.aud(p.priceAud) + ' AUD / month</strong></div></div>' +
+    '<p class="fine">Real payments will run through a licensed Australian payment partner, with a 14-day cancellation (cooling-off) window.</p><button class="btn primary big block" data-a="confirm-checkout">Confirm demo checkout</button><button class="link center" data-a="close">Cancel</button>', 'Demo checkout');
+}
+function installModal() {
+  return sheet('<h2>Install Vault &amp; Key</h2><ol class="steps"><li><strong>Android (Chrome):</strong> tap the ⋮ menu, then <em>Install app</em> (or <em>Add to Home screen</em>).</li><li><strong>iPhone (Safari):</strong> tap the Share button, then <em>Add to Home Screen</em>.</li><li><strong>Computer:</strong> click the install icon at the right of the address bar.</li></ol><button class="btn primary block" data-a="close">Got it</button>', 'Install');
+}
+function restoreModal() {
+  const m = modal;
+  const out = m.found ? '<ul class="docs card">' + m.found.map((f, i) => '<li class="doc"><span class="doc-ic">' + ic('file') + '</span><div class="doc-main"><strong>' + esc(f.title) + '</strong><span class="muted">' + (f.ok ? 'Unlocked' : 'Opened, but could not be checked') + '</span></div><button class="btn small primary" data-a="restore-dl" data-i="' + i + '">Download</button></li>').join('') + '</ul>' : '';
+  return sheet('<h2>Restore on a new phone</h2><p class="muted">Choose the encrypted backup file, then paste the recovery codes from ' + (m.k || 'enough') + ' trusted people (one per line).</p>' +
+    '<label class="btn block filebtn">' + ic('file') + ' ' + (m.backup ? 'Backup chosen ✓' : 'Choose backup file') + '<input id="backup" type="file" accept=".json,application/json" hidden></label>' +
+    '<label class="field"><span>Recovery codes</span><textarea data-in="codes" rows="4" placeholder="One code per line" spellcheck="false">' + esc(m.codes || '') + '</textarea></label>' +
+    (m.err ? '<p class="note warn">' + m.err + '</p>' : '') + out + '<button class="btn primary block" data-a="do-restore">Unlock my documents</button>', 'Restore');
+}
+function confirmModal() {
+  return sheet('<h2>Remove “' + esc(modal.d.title) + '”?</h2><p class="muted">This deletes the locked copy from this device. You can’t undo this.</p><div class="row2"><button class="btn" data-a="close">Keep it</button><button class="btn danger" data-a="do-remove">Remove</button></div>', 'Remove document');
+}
+const MODALS = { lock: lockModal, view: viewModal, demo: demoModal, checkout: checkoutModal, install: installModal, restore: restoreModal, confirm: confirmModal };
+
+/* ---------- render ---------- */
+const VIEWS = { home: homeView, vault: vaultView, family: familyView, plan: planView };
+const TABS = [['home', 'Home', 'home'], ['vault', 'Vault', 'lock'], ['family', 'Family', 'users'], ['plan', 'Plan', 'card']];
+function render() {
+  $('#view').innerHTML = VIEWS[tab]();
+  $('#tabs').innerHTML = TABS.map((t) => '<button class="tab ' + (tab === t[0] ? 'on' : '') + '" data-a="tab" data-t="' + t[0] + '" aria-current="' + (tab === t[0]) + '">' + ic(t[2]) + '<span>' + t[1] + '</span></button>').join('');
+  $('#modal').innerHTML = modal ? MODALS[modal.type]() : '';
+  document.body.classList.toggle('noscroll', !!modal);
+  if (modal) $('#toast').classList.add('hidden');
+  applyTheme();
+}
+function closeModal() { if (viewUrl) { URL.revokeObjectURL(viewUrl); viewUrl = null; } modal = null; render(); }
+const openLock = () => { modal = { type: 'lock', step: 1, cat: 'will' }; render(); };
+async function install() {
+  if (deferredPrompt) { deferredPrompt.prompt(); const r = await deferredPrompt.userChoice.catch(() => null); deferredPrompt = null; if (r && r.outcome === 'accepted') { state.installed = true; save(); render(); } return; }
+  if (isStandalone()) { toast('Vault & Key is already installed.'); return; }
+  modal = { type: 'install' }; render();
+}
+
+const actions = {
+  tab: (el) => { tab = el.dataset.t; modal = null; render(); $('#view').scrollTop = 0; },
+  'dismiss-welcome': () => { setFlag('welcome_dismissed', '1'); render(); },
+  'open-lock': openLock,
+  'go-family': () => { tab = 'family'; render(); },
+  install,
+  filter: (el) => { filter = el.dataset.f; render(); },
+  'pick-cat': (el) => { modal.cat = el.dataset.id; render(); },
+  'use-sample': () => { const s = C.SAMPLE_DOCS.find((x) => x.cat === modal.cat) || C.SAMPLE_DOCS[0]; modal = { ...modal, step: 2, cat: s.cat, title: s.title, name: s.title + '.txt', mime: 'text/plain', bytes: new TextEncoder().encode(s.text) }; render(); },
+  back: () => { modal.step = 1; render(); },
+  'do-lock': async (el) => {
+    el.disabled = true;
+    const title = (modal.title || '').trim() || 'My document';
+    try { await lockDocument({ title, cat: modal.cat, name: modal.name, mime: modal.mime, bytes: modal.bytes }); modal = { type: 'lock', done: true, title }; render(); }
+    catch { toast('That didn’t work. Please try again.'); el.disabled = false; }
+  },
+  'open-doc': async (el) => {
+    try { const { d, plain } = await openDocument(el.dataset.id); if (viewUrl) URL.revokeObjectURL(viewUrl); viewUrl = URL.createObjectURL(new Blob([plain], { type: d.mime || 'application/octet-stream' })); modal = { type: 'view', d, plain }; render(); }
+    catch { toast('This document could not be opened on this device.'); }
+  },
+  'download-doc': () => download(modal.d.name || modal.d.title, modal.plain, modal.d.mime || 'application/octet-stream'),
+  'remove-doc': (el) => { modal = { type: 'confirm', d: state.docs.find((x) => x.id === el.dataset.id) }; render(); },
+  'do-remove': async () => { const id = modal.d.id; await delBlob(id).catch(() => {}); state.docs = state.docs.filter((x) => x.id !== id); save(); closeModal(); toast('Removed.'); },
+  'add-person': () => { state.people.push({ id: 'p' + Date.now().toString(36), role: 'Family or friend', name: '' }); save(); render(); },
+  'remove-person': (el) => { state.people = state.people.filter((p) => p.id !== el.dataset.id); save(); render(); },
+  'set-k': (el) => { state.k = Number(el.dataset.k); save(); render(); },
+  'save-sheet': async () => { if (await saveRecoverySheet()) { toast('Saved. Keep your sheet and backup somewhere safe.'); render(); } },
+  'demo-unlock': () => { modal = { type: 'demo', sel: [], msg: '', ok: false }; render(); },
+  'demo-pick': (el) => demoPick(Number(el.dataset.i)),
+  'demo-reset': () => { modal.sel = []; modal.msg = ''; modal.ok = false; render(); },
+  'pick-plan': (el) => { selectedPlan = el.dataset.id; render(); },
+  checkout: () => { modal = { type: 'checkout' }; render(); },
+  'confirm-checkout': () => { state.plan = selectedPlan; save(); modal = { type: 'checkout', done: true }; render(); },
+  restore: () => { modal = { type: 'restore', codes: '' }; render(); },
+  'do-restore': async () => {
+    const m = modal; m.err = '';
+    try {
+      if (!m.backup) throw new Error('Please choose your backup file first.');
+      const codes = (m.codes || '').split(/\s+/).map((x) => x.trim()).filter(Boolean);
+      if (!codes.length) throw new Error('Please paste the recovery codes.');
+      const res = await E.recoverFromKit(m.backup, codes).catch((e) => { throw new Error(/Need/.test(e.message) ? 'You need more codes — ' + e.message.replace('shares', 'codes') + '.' : 'Those codes don’t match this backup.'); });
+      m.found = res.map((r) => { const meta = m.backup.documents.find((d) => d.id === r.id) || {}; return { title: r.title, bytes: r.bytes, ok: r.digestOk, name: meta.name || r.title, mime: meta.mime || 'application/octet-stream' }; });
+      if (!m.found.length) m.err = 'No documents were in this backup.';
+    } catch (e) { m.err = esc(e.message); }
+    render();
+  },
+  'restore-dl': (el) => { const f = modal.found[Number(el.dataset.i)]; download(f.name, f.bytes, f.mime); },
+  close: closeModal,
+  'close-bg': (el, ev) => { if (ev.target === el) closeModal(); },
+};
+
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-a]');
-  if (!el || el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') return;
-  const a = el.dataset.a, v = el.dataset.v;
-  const map = {
-    tab: () => { tab = v; render(); }, pass: () => { selectedPass = v; render(); }, checkout, stake: directStake, warmup, mkvault: makeVault,
-    seal: sealDocs, unlock: () => unlockDoc(v), relock: () => relock(v), beat: heartbeat,
-    manifest: () => { ui.manifestDoc = v; render(); },
-    save: () => { const d = state.docs.find((x) => x.id === v); download(d.title, unlocked.get(v).bytes, d.mime); },
-    addg: addGuardian, rmg: () => removeGuardian(Number(v)), rotate: () => rotate(state.guardians.map((g) => ({ label: g.label, role: g.role })), 'Manual key rotation'),
-    copy: () => navigator.clipboard.writeText(v).then(() => toast('Share copied.')),
-    saveshare: () => { const [l, s] = v.split('|'); download('key-share-' + l.replace(/\W+/g, '-').toLowerCase() + '.txt', s, 'text/plain'); },
-    heir: heirClaim, restore: restoreDevice, lose: loseDevice, kit: downloadKit, recover: recoverKit,
-    faucet, saverec: () => download(recovered[Number(v)].title, recovered[Number(v)].bytes), sealphotos: sealPhotos, reset: resetAll,
-  };
-  if (map[a]) map[a]();
-});
-document.addEventListener('change', async (ev) => {
-  const el = ev.target;
-  const a = el.dataset && el.dataset.a;
-  if (!a) return;
-  if (a === 'mode') { state.mode = el.value; save(); render(); }
-  else if (a === 'class') { state.accountClass = el.value; save(); render(); }
-  else if (a === 'pro') { proMode = el.checked; render(); }
-  else if (a === 'wallet') { walletOpen = el.checked; render(); }
-  else if (a === 'category') ui.category = el.value;
-  else if (a === 'policy') ui.policy = el.value;
-  else if (a === 'grole') ui.gRole = el.value;
-  else if (a === 'k') ui.k = el.value;
-  else if (a === 'kitenc') ui.kitEncrypted = el.checked;
-  else if (a === 'files') pendingFiles = Array.from(el.files);
-  else if (a === 'photos') pendingPhotos = Array.from(el.files);
-  else if (a === 'kitfile' && el.files[0]) kitFileText = await el.files[0].text();
+  if (!el) return;
+  if (el.dataset.a === 'close-bg' && ev.target !== el) return;
+  const fn = actions[el.dataset.a]; if (fn) fn(el, ev);
 });
 document.addEventListener('input', (ev) => {
-  const el = ev.target; const a = el.dataset && el.dataset.a;
-  if (a === 'owner') { ui.owner = el.value; state.ownerLabel = el.value; save(); }
-  else if (a === 'glabel') ui.gLabel = el.value;
-  else if (a === 'claim') ui.claimShares = el.value;
-  else if (a === 'kitshares') ui.kitShares = el.value;
+  const t = ev.target;
+  if (t.id === 'q') { query = t.value; $('#doc-list').innerHTML = docListHtml(C.filterDocs(state.docs, filter, query)); }
+  else if (t.dataset.in === 'lock-title') modal.title = t.value;
+  else if (t.dataset.in === 'codes') modal.codes = t.value;
 });
-
-/* ---------- install + service worker ---------- */
-let deferredPrompt = null;
-const installBtn = $('#install-btn');
+document.addEventListener('change', async (ev) => {
+  const t = ev.target;
+  if (t.dataset.in === 'owner') { state.ownerName = t.value.trim(); save(); }
+  else if (t.dataset.in === 'person') { const p = state.people.find((x) => x.id === t.dataset.id); if (p) { p.name = t.value.trim(); save(); render(); } }
+  else if (t.id === 'file' && t.files[0]) {
+    const f = t.files[0];
+    if (f.size > 50 * 1024 * 1024) { toast('That file is over 50 MB. Please choose a smaller one.'); return; }
+    modal = { ...modal, step: 2, name: f.name, mime: f.type || 'application/octet-stream', title: f.name.replace(/\.[^.]+$/, ''), bytes: new Uint8Array(await f.arrayBuffer()) }; render();
+  } else if (t.id === 'backup' && t.files[0]) {
+    try { modal.backup = JSON.parse(await t.files[0].text()); if (modal.backup.schema !== 'vault-and-key.backup.v1') throw new Error('x'); modal.k = modal.backup.needed; modal.err = ''; }
+    catch { modal.backup = null; modal.err = 'That doesn’t look like a Vault &amp; Key backup file.'; }
+    render();
+  }
+});
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && modal) closeModal(); });
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredPrompt = e; });
-window.addEventListener('appinstalled', () => { installBtn.classList.add('hidden'); toast('Vault & Key installed.'); });
-installBtn.addEventListener('click', async () => {
-  if (deferredPrompt) { deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt = null; }
-  else toast('In Chrome on Android: menu ⋮ → Install app. (Already installed? Open it from your home screen.)');
-});
-if (window.matchMedia('(display-mode: standalone)').matches) installBtn.classList.add('hidden');
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+window.addEventListener('appinstalled', () => { state.installed = true; save(); render(); toast('Installed. Find Vault & Key on your home screen.'); });
+document.addEventListener('click', (ev) => { const b = ev.target.closest('[data-theme-pick]'); if (b) { setFlag('theme', C.normaliseTheme(b.dataset.themePick)); render(); } });
 
 render();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { scope: './' }).catch(() => {});
